@@ -120,12 +120,30 @@ public final class MendeliannessChecker extends AbstractCli {
     mFlags.registerOptional(STRICT_MISSING_FLAG, "do strict checking that missing values contain expected ploidy").setCategory(SENSITIVITY_TUNING);
     mFlags.registerOptional(SEGREGATION_PROBABILITY_FLAG, "add segregation probability based on pedigree (only if exactly one family is present)").setCategory(SENSITIVITY_TUNING);
     mFlags.registerOptional('l', LENIENT_FLAG, "allow homozygous diploid calls in place of haploid calls and assume missing values are equal to the reference").setCategory(SENSITIVITY_TUNING);
+    mFlags.registerOptional("child-sex", String.class, "SEX", "explicit sex chromosome policy: male, female or unknown").setCategory(SENSITIVITY_TUNING);
+    mFlags.registerOptional("par-dir", File.class, "DIR", "directory containing the four explicit sex chromosome BED files").setCategory(INPUT_OUTPUT);
+    mFlags.registerOptional("ypar-masked", "declare that calls were generated with Y PAR masked (not a validation)").setCategory(SENSITIVITY_TUNING);
     CommonFlags.initIndexFlags(mFlags);
     CommonFlags.initNoGzip(mFlags);
     mFlags.registerOptional(PEDIGREE_FLAG, File.class, FILE, "genome relationships PED file (Default is to extract pedigree information from VCF header fields)").setCategory(SENSITIVITY_TUNING);
     mFlags.setValidator(new Validator() {
       @Override
       public boolean isValid(CFlags flags) {
+        for (String arg : flags.getArguments()) {
+          if (arg.startsWith("--ypar-masked=")) {
+            flags.setParseMessage("--ypar-masked is a flag and does not accept a value; omit it for false");
+            return false;
+          }
+        }
+        if (flags.isSet("child-sex") && !Arrays.asList("male", "female", "unknown").contains(flags.getValue("child-sex"))) {
+          flags.setParseMessage("--child-sex must be male, female or unknown"); return false;
+        }
+        if ((flags.isSet("par-dir") || flags.isSet("ypar-masked")) && !flags.isSet("child-sex")) {
+          flags.setParseMessage("Explicit XY policy requires --child-sex"); return false;
+        }
+        if (flags.isSet("child-sex") && (flags.isSet(LENIENT_FLAG) || flags.isSet(PHASE_FLAG) || flags.isSet(STRICT_MISSING_FLAG) || flags.isSet(OUTPUT_AGGREGATE_FLAG))) {
+          flags.setParseMessage("Explicit XY policy cannot be combined with --lenient, --Xphase, --Xstrict-missing or --Xoutput-aggregate"); return false;
+        }
         return CommonFlags.validateInputFile(flags, INPUT_FLAG)
           && flags.checkInRange(CONCORDANCE_PCT_AGREEMENT, 0.0, false, 100.0, true)
           && flags.checkInRange(CONCORDANCE_MIN_VARIANTS, 0, Integer.MAX_VALUE)
@@ -206,6 +224,9 @@ public final class MendeliannessChecker extends AbstractCli {
 
       final List<VcfAnnotator> annotators = new ArrayList<>();
       final MendeliannessAnnotator mendAnnot = new MendeliannessAnnotator(families, getSexMemo(), aggregate, annotate, lenient, strictMissingPloidy);
+      if (mFlags.isSet("child-sex")) {
+        mendAnnot.setXyPolicy(new XyPolicy((String) mFlags.getValue("child-sex"), (File) mFlags.getValue("par-dir"), mFlags.isSet("ypar-masked")));
+      }
       annotators.add(mendAnnot);
 
       if (annotate) { // All these other annotators do is annotate, so don't bother if no VCF files are being output
@@ -228,7 +249,7 @@ public final class MendeliannessChecker extends AbstractCli {
       final VcfWriterFactory f = new VcfWriterFactory(mFlags).addRunInfo(true);
       try (VcfWriter outputVcf = outputVcfFile != null ? f.make(header2, outputVcfFile) : null) {
         try (VcfWriter inconsistentVcf = inconsistentVcfFile != null ? f.make(header2, inconsistentVcfFile) : null) {
-          try (VcfWriter consistentVcf = consistentVcfFile != null ? f.make(header, consistentVcfFile) : null) {
+          try (VcfWriter consistentVcf = consistentVcfFile != null ? f.make(mFlags.isSet("child-sex") ? header2 : header, consistentVcfFile) : null) {
             try (OutputStreamWriter aggregateWriter = aggregateOutputFile != null ? new OutputStreamWriter(FileUtils.createOutputStream(aggregateOutputFile)) : null) {
               while (vr.hasNext()) {
                 final VcfRecord rec = vr.next();

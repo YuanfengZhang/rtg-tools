@@ -93,6 +93,11 @@ public final class MendeliannessAnnotator implements VcfAnnotator {
   private final boolean mAnnotate; // If true, annotate records with mendelian violation information
 
 
+  private XyPolicy mXyPolicy;
+  private final java.util.Map<String, Long> mXyCounts = new java.util.TreeMap<>();
+
+  void setXyPolicy(XyPolicy policy) { mXyPolicy = policy; }
+
   private VcfHeader mHeader;
   private Sex[] mSampleToSex;
   private TrioConcordance[] mTrioCounts;
@@ -100,6 +105,8 @@ public final class MendeliannessAnnotator implements VcfAnnotator {
   private String mTemplateName = "";
   private Consistency mLastWasInconsistent = Consistency.INCOMPLETE_UNKNOWN;
 
+  private long mXyEligible;
+  private long mXyViolations;
   private long mTotalRecords;
   private long mStrangeChildPloidyRecords;
   private long mUnknownConsistencyRecords;
@@ -443,7 +450,7 @@ public final class MendeliannessAnnotator implements VcfAnnotator {
     if (mHeader.getSampleIndex(sample) == -1) {
       throw new NoTalkbackSlimException("Pedigree " + label + " specification '" + sample + "' not contained in samples");
     }
-    if (mSampleToSex[mHeader.getSampleIndex(sample)] == null) {
+    if (mXyPolicy == null && mSampleToSex[mHeader.getSampleIndex(sample)] == null) {
       throw new NoTalkbackSlimException("No sex specified for sample '" + sample + "'");
     }
   }
@@ -468,6 +475,28 @@ public final class MendeliannessAnnotator implements VcfAnnotator {
     initLookups();
 
     checkHeader();
+    if (mXyPolicy != null) {
+      final java.util.Set<String> children = new java.util.HashSet<>();
+      Sex knownSex = null;
+      boolean unknownSex = false;
+      for (Family family : mFamilies) {
+        for (String child : family.getChildren()) {
+          children.add(child);
+          final Sex sex = family.pedigree().getSex(child);
+          if (sex != null && sex != Sex.EITHER) {
+            if (knownSex != null && knownSex != sex) { throw new NoTalkbackSlimException("Global --child-sex is ambiguous across mixed-sex children"); }
+            knownSex = sex;
+            if (mXyPolicy.mSex != Sex.EITHER && sex != mXyPolicy.mSex) { throw new NoTalkbackSlimException("--child-sex conflicts with pedigree for " + child); }
+          } else { unknownSex = true; }
+        }
+      }
+      if (children.size() > 1 && unknownSex) { throw new NoTalkbackSlimException("Global --child-sex requires unambiguous pedigree sex for multiple children"); }
+      if (mAnnotate) {
+        for (String tag : new String[]{"XY_STATUS", "XY_REASON", "XY_REGION"}) {
+          header.ensureContains(new InfoField(tag, MetaType.STRING, new VcfNumber("1"), "Explicit XY policy " + tag.substring(3).toLowerCase(java.util.Locale.ROOT)));
+        }
+      }
+    }
 
     if (mAnnotate) {
       header.ensureContains(new InfoField(INFO_VIOLATION, MetaType.STRING, new VcfNumber("."), "Variant violates mendelian inheritance constraints"));
@@ -478,17 +507,105 @@ public final class MendeliannessAnnotator implements VcfAnnotator {
 
   @Override
   public void annotate(VcfRecord rec) {
-    if (!mTemplateName.equals(rec.getSequenceName())) {
+    if (!mTemplateName.equals(rec.getSequenceName()) && (mXyPolicy == null || !XyPolicy.chromosome(rec.getSequenceName()).matches("[XY]"))) {
       mTemplateName = rec.getSequenceName();
       updateExpectedAlleleCounts(mSexMemo, mTemplateName);
     }
     if (!rec.hasFormat(VcfUtils.FORMAT_GENOTYPE)) {
       throw new NoTalkbackSlimException("Record does not contain GT field: " + rec);
     }
+    if (mXyPolicy != null && XyPolicy.chromosome(rec.getSequenceName()).matches("[XY]")) {
+      annotateExplicit(rec);
+      return;
+    }
     ++mTotalRecords;
     final boolean badPloidy = hasBadCallPloidy(rec);
     final Consistency mendelianness = checkMendelianness(rec);
     mLastWasInconsistent = badPloidy ? Consistency.INCONSISTENT : mendelianness;
+
+  }
+
+  // Required-only validation and internal pseudo-diploid collapse. Output GT is never rewritten.
+  private void annotateExplicit(VcfRecord rec) {
+    rec.removeInfo(INFO_VIOLATION);
+    rec.removeInfo(INFO_UNKNOWN);
+    rec.removeFormat(FORMAT_PLOIDY);
+    String region = mXyPolicy.region(rec);
+    String reason = mXyPolicy.exclusion(region);
+    if (region.equals("boundary_crossing")) { region = "unclassified"; }
+    if (reason == null && (!rec.getRefCall().matches("[ACGTNacgtn]+")
+        || rec.getAltCalls().stream().anyMatch(a -> !a.matches("[ACGTNacgtn]+")))) {
+      reason = "unsupported_variant";
+    }
+    boolean violation = false;
+    boolean evaluated = false;
+    if (reason == null) {
+      for (Family family : mFamilies) {
+        for (String child : family.getChildren()) {
+          final int[] indices = {mHeader.getSampleIndex(family.getFather()), mHeader.getSampleIndex(family.getMother()), mHeader.getSampleIndex(child)};
+          final int[] expected = {2, 2, 2};
+          if (region.equals("X_nonPAR")) {
+            expected[0] = mXyPolicy.mSex == Sex.MALE ? 0 : 1;
+            expected[2] = mXyPolicy.mSex == Sex.MALE ? 1 : 2;
+          } else if (region.equals("Y_nonPAR")) {
+            expected[0] = 1; expected[1] = 0; expected[2] = 1;
+          }
+          final Genotype[] gt = new Genotype[3];
+          String excluded = null;
+          boolean nonref = false;
+          final List<String> calls = rec.getFormat(VcfUtils.FORMAT_GENOTYPE);
+          for (int k = 0; k < 3; ++k) {
+            if (expected[k] == 0) { continue; }
+            final Genotype raw = new Genotype(calls.get(indices[k]));
+            if (raw.incomplete()) { excluded = "required_gt_missing"; break; }
+            gt[k] = raw;
+          }
+          if (excluded == null) {
+            for (int k = 0; k < 3; ++k) {
+              if (expected[k] == 0) { continue; }
+              final Genotype raw = gt[k];
+              String bad = null;
+              if (expected[k] == 1 && raw.length() == 2) {
+                if (!raw.homozygous()) { bad = "haploid_heterozygous"; }
+                else { gt[k] = new Genotype(new int[]{raw.get(0)}); }
+              } else if (raw.length() != expected[k]) { bad = "unexpected_ploidy"; }
+              if (bad != null) {
+                if (excluded == null || bad.equals("haploid_heterozygous")) { excluded = bad; }
+                if (mAnnotate) { rec.setFormatAndSample(FORMAT_PLOIDY, ploidyMessage(expected[k]), indices[k]); }
+              }
+              for (int a = 0; a < raw.length(); ++a) { nonref |= raw.get(a) > 0; }
+            }
+          }
+          if (excluded == null && !nonref) { excluded = "all_required_reference"; }
+          if (excluded != null) { reason = XyPolicy.preferReason(reason, excluded); continue; }
+          final Consistency status;
+          if (expected[0] == 0 || expected[1] == 0) {
+            // Explicit source selection: never infer the contributing parent from GT length.
+            final Genotype parent = expected[0] == 0 ? gt[1] : gt[0];
+            status = parent.contains(gt[2].get(0)) == TRUE ? Consistency.CONSISTENT : Consistency.INCONSISTENT;
+          } else {
+            status = checkDiploidChild(gt[0], gt[1], gt[2]);
+          }
+          evaluated = true;
+          violation |= status == Consistency.INCONSISTENT;
+          if (status == Consistency.INCONSISTENT && mAnnotate) { rec.addInfo(INFO_VIOLATION, child + ":" + calls.get(indices[0]) + "+" + calls.get(indices[1]) + "->" + calls.get(indices[2])); }
+        }
+      }
+    }
+    // A multi-child record is eligible only when all required trios are eligible.
+    if (reason == null && evaluated) {
+      ++mXyEligible;
+      if (violation) { ++mXyViolations; reason = "mendelian_violation"; }
+    } else if (mAnnotate) { rec.removeInfo(INFO_VIOLATION); }
+    final String status = XyPolicy.status(reason);
+    mLastWasInconsistent = status.equals("violation") ? Consistency.INCONSISTENT : status.equals("consistent") ? Consistency.CONSISTENT : Consistency.INCOMPLETE_UNKNOWN;
+    mXyCounts.merge(region + "\t" + status + "\t" + (reason == null ? "pass" : reason), 1L, Long::sum);
+    if (mAnnotate) {
+      rec.setInfo("XY_REGION", region);
+      rec.setInfo("XY_STATUS", status);
+      rec.setInfo("XY_REASON", reason == null ? "pass" : reason);
+      if (!status.equals("consistent") && !status.equals("violation")) { rec.addInfo(INFO_UNKNOWN, reason); }
+    }
   }
 
   /**
@@ -519,6 +636,14 @@ public final class MendeliannessAnnotator implements VcfAnnotator {
    * @param out destination for summary stats.
    */
   public void printSummary(final PrintStream out) {
+    if (mXyPolicy != null) {
+      out.println("XY policy: BED-v1; child-sex=" + mXyPolicy.mSex + "; ypar-masked=" + mXyPolicy.mMasked + " (caller declaration, not validation)");
+      out.println("XY_REGION\tXY_STATUS\tXY_REASON\tRECORDS");
+      mXyCounts.forEach((key, value) -> out.println(key + "\t" + value));
+      out.println("XY eligible=" + mXyEligible + " violations=" + mXyViolations
+        + " violation-rate=" + (mXyEligible == 0 ? "NA" : Utils.realFormat((double) mXyViolations / mXyEligible, 6)));
+    }
+    if (mXyPolicy != null) { out.println("Legacy summary scope: non-XY records only"); }
     assert mBadPloidyRecords <= mTotalRecords;
     final long goodPloidy = mTotalRecords - mBadPloidyRecords;
     assert mBadMendelianRecords <= goodPloidy;
