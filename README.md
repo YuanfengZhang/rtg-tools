@@ -10,7 +10,7 @@ RTG Tools is a subset of [RTG Core](https://github.com/RealTimeGenomics/rtg-core
 
 Conventional tools attempt comparison by directly comparing variant positions, alleles, and genotypes, however they are inherently unable to deal with differences in representation that commonly arise, particularly when dealing with complex variants or when comparing variants produced by different callers.  More details are in this presentation on [slideshare](http://www.slideshare.net/GenomeInABottle/140127-rtg-vcfeval-vcf-comparison-tool) and this manuscript on [bioRxiv](http://biorxiv.org/content/early/2015/08/02/023754). Comparison approaches based on normalization or decomposition can alleviate these problem but often fail to deal with more complex situations.
 
-RTG `vcfeval` performs variant comparison at the haplotype level, that is, it determines whether the genotypes asserted in the VCFs under comparison result in the same genomic sequence when applied to the reference genome.  This in itself is a non-trivial problem and naive approaches face a combinatorial explosion to determine the most accurate analysis.  To date, no other tool is capable of performing this analysis as accurately and as fast as RTG `vcfeval`.  RTG developed `vcfeval` for in-house use in 2010, and through our collaborations we found this tool to be highly useful outside of RTG. RTG vcfeval outputs VCF files containing the results of comparison, summary metrics, and ROC curve data files.
+RTG `vcfeval` performs variant comparison at the haplotype level, that is, it determines whether the genotypes asserted in the VCFs under comparison result in the same genomic sequence when applied to the reference genome.  This in itself is a non-trivial problem and naive approaches face a combinatorial explosion to determine the most accurate analysis.  RTG vcfeval outputs VCF files containing the results of comparison, summary metrics, and ROC curve data files.
 
 In conjunction with `vcfeval`, the `rocplot` command provides an easy way to interactively examine the ROC curves from one or more `vcfeval` runs as an aid to selecting appropriate scoring attributes and filtering thresholds. A quick screen capture is shown below:
 
@@ -143,7 +143,7 @@ Thus `--lenient` cannot permit homozygous pseudo-diploid calls while preserving 
 
 ### 3. XY implementation, CLI and outputs
 
-This fork adds an opt-in policy to `mendelian`. With no new options, the upstream SDF-driven behavior is unchanged. Build provenance starts at commit `f72c7991`, whose product version is 3.13; this checkout does not have a 3.13 tag.
+This fork adds an opt-in policy to `mendelian`. With no new options, the upstream SDF-driven behavior is unchanged.
 
 ```sh
 rtg format -o reference.sdf reference.fa
@@ -195,14 +195,14 @@ For several children, a record counts only if every trio is eligible. Any trio v
 By default, RTG processes FILTER `PASS` or `.` records. Add `--all-records` to include filtered records.
 
 
-The implementation changes the following files at accepted commit `85826e0d`; `Genotype.java`, `SexMemo.java` and `ReferenceGenome.java` are unchanged.
+The implementation changes the following files at commit `85826e0d`; `Genotype.java`, `SexMemo.java` and `ReferenceGenome.java` are unchanged.
 
 - [`src/main/java/com/rtg/vcf/mendelian/MendeliannessChecker.java`](https://github.com/YuanfengZhang/rtg-tools/blob/85826e0d53e152bdbb33dab61dfcb383d61c327d/src/main/java/com/rtg/vcf/mendelian/MendeliannessChecker.java): Modified: registers and validates the explicit CLI options, constructs the policy and passes it to the annotator.
 - [`src/main/java/com/rtg/vcf/mendelian/MendeliannessAnnotator.java`](https://github.com/YuanfengZhang/rtg-tools/blob/85826e0d53e152bdbb33dab61dfcb383d61c327d/src/main/java/com/rtg/vcf/mendelian/MendeliannessAnnotator.java): Modified: checks agreement between pedigree sex and command-line sex, selects X and Y records, checks only required genotypes, reuses native transmission operations and keeps XY counters separate from the legacy path.
 - [`src/main/java/com/rtg/vcf/mendelian/XyPolicy.java`](https://github.com/YuanfengZhang/rtg-tools/blob/85826e0d53e152bdbb33dab61dfcb383d61c327d/src/main/java/com/rtg/vcf/mendelian/XyPolicy.java): Added: loads and validates BED resources and optional PAR names, classifies full supported reference spans, and selects exclusion reasons and their stable priority.
 - [`src/test/java/com/rtg/vcf/mendelian/XyPolicyTest.java`](https://github.com/YuanfengZhang/rtg-tools/blob/85826e0d53e152bdbb33dab61dfcb383d61c327d/src/test/java/com/rtg/vcf/mendelian/XyPolicyTest.java): Added: tests the combinations of region, child sex and masking declaration, required-only genotypes, pseudo-diploid handling, resource validation, conflicts between command-line and pedigree sex and family-order-independent exclusions.
 
-The following excerpts are copied verbatim from the accepted source, not pseudocode.
+The following excerpts are from commit `85826e0d`.
 
 The CLI registers two value-taking options and a value-free masking declaration. The validator at lines 132-136 separately rejects `--ypar-masked=...`, including false. Source: [`src/main/java/com/rtg/vcf/mendelian/MendeliannessChecker.java:123-125`](https://github.com/YuanfengZhang/rtg-tools/blob/85826e0d53e152bdbb33dab61dfcb383d61c327d/src/main/java/com/rtg/vcf/mendelian/MendeliannessChecker.java#L123-L125).
 
